@@ -1,0 +1,176 @@
+name: Release
+
+# Every push to main ships a signed, notarized release and updates the
+# Sparkle appcast. The release line comes from VERSION and GitHub's persistent
+# workflow run number, so replacing git history cannot lower the app version.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  APP_NAME: Witz Lyte
+  ZIP_NAME: Witz-Lyte.zip
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: swift test
+
+      - name: Compute version
+        id: version
+        run: |
+          BASE="$(tr -d '[:space:]' < VERSION)"
+          VERSION="${BASE}.${GITHUB_RUN_NUMBER}"
+          BUILD="$((1000 + GITHUB_RUN_NUMBER))"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Version: ${VERSION} (build ${BUILD})"
+
+      - name: Stamp Info.plist
+        run: |
+          plutil -replace CFBundleShortVersionString -string "${{ steps.version.outputs.version }}" Resources/Info.plist
+          plutil -replace CFBundleVersion -string "${{ steps.version.outputs.build }}" Resources/Info.plist
+
+      - name: Import signing certificate
+        env:
+          CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          trap 'rm -f certificate.p12' EXIT
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > certificate.p12
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain-db
+          security set-keychain-settings -lut 21600 build.keychain-db
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain-db
+          security import certificate.p12 -k build.keychain-db -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" build.keychain-db
+          security list-keychains -d user -s build.keychain-db login.keychain-db
+
+      - name: Build, sign
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: ./build.sh
+
+      - name: Notarize app
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          trap 'rm -f asc_key.p8 notarize.zip' EXIT
+          printf '%s' "$ASC_API_KEY_P8" > asc_key.p8
+          ditto -c -k --sequesterRsrc --keepParent "dist/${APP_NAME}.app" notarize.zip
+          xcrun notarytool submit notarize.zip \
+            --key asc_key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+            --wait --timeout 20m
+          xcrun stapler staple "dist/${APP_NAME}.app"
+
+      - name: Package zip + dmg
+        id: package
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          trap 'rm -f asc_key.p8' EXIT
+          printf '%s' "$ASC_API_KEY_P8" > asc_key.p8
+          # zip of the stapled app — this is both the download and the Sparkle enclosure
+          ditto -c -k --sequesterRsrc --keepParent "dist/${APP_NAME}.app" "$ZIP_NAME"
+
+          # drag-to-install DMG
+          # Fixed asset name so releases/latest/download/Witz-Lyte.dmg is a
+          # permanent "always newest" link (the release tag carries the version).
+          DMG_NAME="Witz-Lyte.dmg"
+          STAGING="dist/dmg-staging"
+          mkdir -p "$STAGING"
+          cp -R "dist/${APP_NAME}.app" "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG_NAME"
+          codesign --sign "$SIGN_IDENTITY" --timestamp "$DMG_NAME"
+          xcrun notarytool submit "$DMG_NAME" \
+            --key asc_key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+            --wait --timeout 20m
+          xcrun stapler staple "$DMG_NAME"
+          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Sparkle appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          BUILD="${{ steps.version.outputs.build }}"
+          SPARKLE_VERSION="$(jq -r '.pins[] | select(.identity == "sparkle") | .state.version' Package.resolved)"
+          test -n "$SPARKLE_VERSION" && test "$SPARKLE_VERSION" != "null"
+          curl --fail --show-error --silent --location --retry 3 \
+            -o sparkle.tar.xz \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+          mkdir -p sparkle-dist && tar -xf sparkle.tar.xz -C sparkle-dist
+          trap 'rm -f sparkle_private.key' EXIT
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > sparkle_private.key
+          SIG_ATTRS="$(./sparkle-dist/bin/sign_update -f sparkle_private.key "$ZIP_NAME")"
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${ZIP_NAME}"
+          cat > appcast.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+            <channel>
+              <title>Witz Lyte</title>
+              <item>
+                <title>${VERSION}</title>
+                <pubDate>$(date -u "+%a, %d %b %Y %H:%M:%S +0000")</pubDate>
+                <sparkle:version>${BUILD}</sparkle:version>
+                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                <sparkle:releaseNotesLink>https://github.com/${GITHUB_REPOSITORY}/releases/tag/v${VERSION}</sparkle:releaseNotesLink>
+                <enclosure url="${URL}" ${SIG_ATTRS} type="application/octet-stream"/>
+              </item>
+            </channel>
+          </rss>
+          EOF
+          cat appcast.xml
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="v${VERSION}"
+          DMG_NAME="${{ steps.package.outputs.dmg_name }}"
+          NOTES="Signed & notarized by Apple. Auto-update via Sparkle.
+
+          **Install:** download \`${ZIP_NAME}\`, unzip, drag **Witz Lyte.app** to Applications — or use the DMG.
+          Existing users on 1.2+ update automatically."
+
+          if TAG_SHA="$(git rev-list -n 1 "$TAG" 2>/dev/null)" && [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "Release tag $TAG points to $TAG_SHA, not $GITHUB_SHA; refusing to overwrite it." >&2
+            exit 1
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "$ZIP_NAME" "$DMG_NAME" appcast.xml
+            gh release edit "$TAG" --title "Witz Lyte ${VERSION}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" \
+              --title "Witz Lyte ${VERSION}" \
+              --notes "$NOTES" \
+              --latest \
+              "$ZIP_NAME" "$DMG_NAME" appcast.xml
+          fi
